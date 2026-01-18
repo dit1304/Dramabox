@@ -1,8 +1,5 @@
+// MemStorage is sufficient as we are proxying data.
 import { type User, type InsertUser } from "@shared/schema";
-import { randomUUID } from "crypto";
-
-// modify the interface with any CRUD methods
-// you might need
 
 export interface IStorage {
   getUser(id: string): Promise<User | undefined>;
@@ -28,7 +25,7 @@ export class MemStorage implements IStorage {
   }
 
   async createUser(insertUser: InsertUser): Promise<User> {
-    const id = randomUUID();
+    const id = "1"; // simplified for proxy app
     const user: User = { ...insertUser, id };
     this.users.set(id, user);
     return user;
