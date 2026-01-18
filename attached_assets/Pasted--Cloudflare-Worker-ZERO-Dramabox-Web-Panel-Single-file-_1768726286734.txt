@@ -1,0 +1,786 @@
+/**
+ * Cloudflare Worker - ZERO Dramabox Web Panel (Single-file)
+ * ✅ Web UI served by Worker
+ * ✅ Proxy API via Worker to avoid CORS (/api/* -> API_BASE/*)
+ * ✅ Always adds lang=in
+ * ✅ Episode list BELOW player
+ * ✅ Player TOP + Next/Prev episode
+ * ✅ Quality dropdown (qualities[])
+ * ✅ chapterIndex 0 included (Ep 1 = chapterIndex 0)
+ *
+ * ENV (optional):
+ * - PANEL_TOKEN: if set, require ?token=...
+ */
+
+const API_BASE = "https://dramabos.asia/api/dramabox/api";
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+
+    // ---- simple gate (optional) ----
+    if (env.PANEL_TOKEN) {
+      const token = url.searchParams.get("token") || "";
+      if (token !== env.PANEL_TOKEN) {
+        return new Response("Forbidden (missing/invalid token)", { status: 403 });
+      }
+    }
+
+    // ---- API proxy to bypass CORS ----
+    if (url.pathname.startsWith("/api/")) {
+      return proxyApi(request, url);
+    }
+
+    // ---- home page ----
+    if (url.pathname === "/" || url.pathname === "/index.html") {
+      return new Response(htmlPage(), {
+        status: 200,
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+        },
+      });
+    }
+
+    return new Response("Not found", { status: 404 });
+  },
+};
+
+async function proxyApi(request, url) {
+  // /api/foryou/1  ->  {API_BASE}/foryou/1?lang=in
+  const targetPath = url.pathname.replace(/^\/api/, ""); // keep leading slash
+  const targetUrl = new URL(API_BASE + targetPath);
+
+  // copy query
+  for (const [k, v] of url.searchParams.entries()) targetUrl.searchParams.set(k, v);
+
+  // force lang=in if not present
+  if (!targetUrl.searchParams.get("lang")) targetUrl.searchParams.set("lang", "in");
+
+  // handle preflight
+  if (request.method === "OPTIONS") {
+    return new Response(null, {
+      status: 204,
+      headers: corsHeaders(),
+    });
+  }
+
+  const init = {
+    method: request.method,
+    headers: new Headers(request.headers),
+    body:
+      request.method === "GET" || request.method === "HEAD"
+        ? null
+        : await request.arrayBuffer(),
+  };
+
+  // remove hop-by-hop headers
+  init.headers.delete("host");
+  init.headers.delete("cf-connecting-ip");
+  init.headers.delete("x-forwarded-for");
+  init.headers.delete("x-real-ip");
+
+  const res = await fetch(targetUrl.toString(), {
+    ...init,
+    cf: { cacheEverything: true, cacheTtl: 10 },
+  });
+
+  const headers = new Headers(res.headers);
+  const c = corsHeaders();
+  c.forEach((v, k) => headers.set(k, v));
+  headers.set("cache-control", "no-store");
+
+  return new Response(res.body, { status: res.status, headers });
+}
+
+function corsHeaders() {
+  return new Headers({
+    "access-control-allow-origin": "*",
+    "access-control-allow-methods": "GET,POST,OPTIONS",
+    "access-control-allow-headers": "content-type,authorization",
+  });
+}
+
+function htmlPage() {
+  return `<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ZERO Dramabox Panel</title>
+  <style>
+    :root{
+      --bg:#0b1020; --card:#121a33; --muted:#9aa6c1; --text:#e9eefc;
+      --accent:#6aa8ff; --accent2:#a78bfa; --danger:#ff6b6b;
+      --border: rgba(255,255,255,.08);
+      --shadow: 0 14px 40px rgba(0,0,0,.35);
+      --radius:18px;
+    }
+    *{box-sizing:border-box}
+    body{
+      margin:0; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial;
+      background: radial-gradient(1200px 800px at 20% -10%, rgba(167,139,250,.25), transparent 55%),
+                  radial-gradient(1200px 800px at 120% 10%, rgba(106,168,255,.22), transparent 50%),
+                  var(--bg);
+      color:var(--text);
+    }
+    .wrap{max-width:1120px; margin:0 auto; padding:18px}
+    .topbar{
+      display:flex; gap:12px; align-items:center; justify-content:space-between;
+      padding:14px 14px; border:1px solid var(--border); border-radius: var(--radius);
+      background: rgba(18,26,51,.72); backdrop-filter: blur(10px);
+      box-shadow: var(--shadow);
+      position: sticky; top: 10px; z-index: 5;
+    }
+    .brand{display:flex; gap:10px; align-items:center}
+    .dot{width:10px; height:10px; border-radius:999px; background:#38d38a; box-shadow:0 0 0 6px rgba(56,211,138,.12)}
+    .title{font-weight:800; letter-spacing:.3px}
+    .actions{display:flex; gap:10px; align-items:center; flex-wrap:wrap; justify-content:flex-end}
+    .seg{display:flex; gap:8px; flex-wrap:wrap}
+    .btn{
+      border:1px solid var(--border);
+      background: linear-gradient(135deg, rgba(106,168,255,.22), rgba(167,139,250,.18));
+      color: var(--text);
+      padding:10px 12px; border-radius: 14px; cursor:pointer;
+      font-weight:700; font-size:13px;
+      transition: transform .08s ease, border-color .2s ease;
+      user-select:none;
+    }
+    .btn:hover{transform: translateY(-1px); border-color: rgba(255,255,255,.18)}
+    .btn.ghost{background: rgba(255,255,255,.04)}
+    .btn.small{padding:8px 10px; font-size:12px; border-radius:12px}
+    input{
+      border:1px solid var(--border);
+      background: rgba(255,255,255,.04);
+      color: var(--text);
+      padding:10px 12px; border-radius: 14px; outline:none;
+      min-width: 210px;
+    }
+    .grid{
+      display:grid; gap:14px;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      margin-top:16px;
+    }
+    @media (max-width: 980px){ .grid{grid-template-columns: repeat(3, 1fr)} }
+    @media (max-width: 720px){ .grid{grid-template-columns: repeat(2, 1fr)} input{min-width:160px} }
+    @media (max-width: 440px){ .grid{grid-template-columns: 1fr} }
+    .card{
+      border:1px solid var(--border);
+      border-radius: var(--radius);
+      background: rgba(18,26,51,.72);
+      backdrop-filter: blur(10px);
+      box-shadow: var(--shadow);
+      overflow:hidden;
+      display:flex; flex-direction:column;
+      min-height: 260px;
+    }
+    .card .meta{padding:12px 12px 0 12px}
+    .card h3{margin:0; font-size:15px; line-height:1.25}
+    .cover{
+      margin:10px 12px 0 12px;
+      border-radius: 14px;
+      width: calc(100% - 24px);
+      aspect-ratio: 16/9;
+      object-fit: cover;
+      border: 1px solid var(--border);
+      background: rgba(255,255,255,.03);
+    }
+    .card .foot{
+      margin-top:auto;
+      padding:12px;
+      display:flex; gap:10px; align-items:center; justify-content:space-between;
+    }
+    .pill{
+      font-size:12px; color: rgba(233,238,252,.9);
+      padding:6px 10px; border-radius:999px;
+      background: rgba(255,255,255,.05);
+      border:1px solid var(--border);
+    }
+    .viewer{
+      margin-top:16px;
+      border:1px solid var(--border);
+      border-radius: var(--radius);
+      background: rgba(18,26,51,.72);
+      backdrop-filter: blur(10px);
+      box-shadow: var(--shadow);
+      overflow:hidden;
+    }
+    .viewerHead{
+      padding:14px;
+      display:flex; gap:10px; align-items:flex-start; justify-content:space-between;
+      border-bottom:1px solid var(--border);
+    }
+    .viewerTitle{font-size:16px; font-weight:900; margin:0}
+    .viewerSub{font-size:12px; color:var(--muted); margin-top:4px}
+    .playerWrap{padding:14px}
+    video{
+      width:100%;
+      max-height: 60vh;
+      border-radius: 16px;
+      border:1px solid var(--border);
+      background:#000;
+    }
+    .playerBar{
+      margin-top:10px;
+      display:flex; gap:10px; flex-wrap:wrap; align-items:center; justify-content:space-between;
+    }
+    .leftBar{display:flex; gap:10px; flex-wrap:wrap; align-items:center}
+    .epNav{display:flex; gap:10px; flex-wrap:wrap}
+    .status{color: var(--muted); font-size:12px}
+    select{
+      border:1px solid var(--border);
+      background: rgba(255,255,255,.04);
+      color: var(--text);
+      padding:8px 10px;
+      border-radius:12px;
+      outline:none;
+      font-weight:800;
+      font-size:12px;
+    }
+    .episodes{
+      padding:14px;
+      border-top:1px solid var(--border);
+    }
+    .episodes h4{margin:0 0 10px 0; font-size:14px}
+    .epGrid{
+      display:grid; gap:10px;
+      grid-template-columns: repeat(8, minmax(0, 1fr));
+    }
+    @media (max-width: 980px){ .epGrid{grid-template-columns: repeat(6, 1fr)} }
+    @media (max-width: 720px){ .epGrid{grid-template-columns: repeat(4, 1fr)} }
+    @media (max-width: 440px){ .epGrid{grid-template-columns: repeat(3, 1fr)} }
+    .epBtn{
+      border:1px solid var(--border);
+      background: rgba(255,255,255,.04);
+      color: var(--text);
+      padding:10px 8px;
+      border-radius: 14px;
+      font-weight:800;
+      cursor:pointer;
+      font-size:12px;
+    }
+    .epBtn:hover{border-color: rgba(255,255,255,.18)}
+    .epBtn.active{
+      background: linear-gradient(135deg, rgba(106,168,255,.28), rgba(167,139,250,.20));
+      border-color: rgba(255,255,255,.22);
+    }
+    .toast{
+      position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%);
+      background: rgba(18,26,51,.9); border:1px solid var(--border);
+      padding:10px 12px; border-radius: 14px; color: var(--text);
+      box-shadow: var(--shadow); display:none; z-index:99;
+      max-width: min(560px, calc(100% - 20px));
+      font-size: 13px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="topbar">
+      <div class="brand">
+        <div class="dot"></div>
+        <div>
+          <div class="title">ZERO Dramabox Panel</div>
+        </div>
+      </div>
+      <div class="actions">
+        <div class="seg">
+          <button class="btn ghost" id="btnForyou">For You</button>
+          <button class="btn ghost" id="btnNew">Terbaru</button>
+          <button class="btn ghost" id="btnRank">Populer</button>
+        </div>
+        <input id="q" placeholder="Cari judul… (enter)" />
+        <button class="btn" id="btnSearch">Search</button>
+      </div>
+    </div>
+
+    <div id="viewer" class="viewer" style="display:none"></div>
+    <div id="grid" class="grid"></div>
+    <div class="toast" id="toast"></div>
+  </div>
+
+<script>
+  // ================= CONFIG =================
+  const API = "/api"; // proxy prefix
+  const DRAMA_PER_PAGE = 12;
+
+  // ================= STATE =================
+  const state = {
+    mode: "foryou",
+    page: 1,
+    query: "",
+    list: [],
+
+    currentBook: null,
+    currentTitle: "",
+    currentCover: "",
+
+    // chapters = array of chapterIndex numbers sorted asc
+    chapterIndexes: [],
+    currentChapterIndex: 0, // IMPORTANT: include 0
+    lastPlayerJson: null,
+
+    // user preference for quality (per book)
+    preferredQuality: null,
+  };
+
+  // ================ HELPERS ================
+  const $ = (id) => document.getElementById(id);
+
+  function toast(msg){
+    const t = $("toast");
+    t.textContent = msg;
+    t.style.display = "block";
+    clearTimeout(toast._t);
+    toast._t = setTimeout(()=> t.style.display="none", 2500);
+  }
+
+  function esc(s){
+    return String(s ?? "")
+      .replaceAll("&","&amp;")
+      .replaceAll("<","&lt;")
+      .replaceAll(">","&gt;");
+  }
+
+  async function jget(path){
+    // lang=in dipaksa oleh proxy Worker (kalau lupa)
+    const res = await fetch(API + path, { headers: { "accept": "application/json" }});
+    if(!res.ok) throw new Error("HTTP " + res.status);
+    return res.json();
+  }
+
+  function pickCover(item){
+    return item?.cover || item?.bookCover || item?.bookPic || item?.poster || "";
+  }
+
+  function pickName(item){
+    return item?.bookName || item?.name || item?.title || "Untitled";
+  }
+
+  function getEpNumberFromChapterIndex(chIdx){
+    // Ep 1 = chapterIndex 0
+    return Number(chIdx) + 1;
+  }
+
+  function getChapterIndexByEpNumber(ep){
+    // Ep 1 => chapterIndex 0
+    return Number(ep) - 1;
+  }
+
+  function setStatus(text){
+    const el = $("viewer")?.querySelector("#status");
+    if(el) el.textContent = text;
+  }
+
+  function savePreferredQuality(bookId, q){
+    try{
+      localStorage.setItem("prefQ:" + bookId, String(q));
+    }catch{}
+  }
+
+  function loadPreferredQuality(bookId){
+    try{
+      const v = localStorage.getItem("prefQ:" + bookId);
+      if(!v) return null;
+      const n = parseInt(v, 10);
+      return Number.isFinite(n) ? n : null;
+    }catch{
+      return null;
+    }
+  }
+
+  // ============== RENDER LIST ==============
+  function renderList(){
+    const grid = $("grid");
+    grid.innerHTML = "";
+    if(!state.list.length){
+      grid.innerHTML = '<div style="color: var(--muted); padding: 10px">Tidak ada data.</div>';
+      return;
+    }
+    for(const item of state.list){
+      const bookId = item.bookId ?? item.id ?? "";
+      const name = pickName(item);
+      const cover = pickCover(item);
+      const eps = item.chapterCount ?? item.chapter_count ?? "-";
+
+      const card = document.createElement("div");
+      card.className = "card";
+      card.innerHTML = \`
+        <div class="meta">
+          <h3>\${esc(name)}</h3>
+        </div>
+        \${cover ? \`<img class="cover" src="\${esc(cover)}" alt="cover" loading="lazy">\` : ""}
+        <div class="foot">
+          <span class="pill">\${esc(eps + " eps")}</span>
+          <button class="btn small" data-open="\${esc(bookId)}">▶️ Buka</button>
+        </div>
+      \`;
+      card.querySelector("[data-open]").addEventListener("click", () => openBook(bookId, name, cover));
+      grid.appendChild(card);
+    }
+  }
+
+  // ============== VIEWER (PLAYER TOP, EPS BELOW) ==============
+  function renderViewer(){
+    const v = $("viewer");
+    if(!state.currentBook){
+      v.style.display = "none";
+      v.innerHTML = "";
+      return;
+    }
+
+    const total = state.chapterIndexes.length || 0;
+    const curIdx = state.currentChapterIndex;
+    const curEp = getEpNumberFromChapterIndex(curIdx);
+
+    v.style.display = "block";
+    v.innerHTML = \`
+      <div class="viewerHead">
+        <div>
+          <div class="viewerTitle">\${esc(state.currentTitle)}</div>
+          <div class="viewerSub">Episode <b>\${curEp}</b> / \${total || "-"}</div>
+        </div>
+        <div style="display:flex; gap:10px; flex-wrap:wrap">
+          <button class="btn ghost small" id="btnClose">✖ Tutup</button>
+        </div>
+      </div>
+
+      <div class="playerWrap">
+        <video id="video" controls playsinline></video>
+
+        <div class="playerBar">
+          <div class="leftBar">
+            <div class="epNav">
+              <button class="btn small ghost" id="btnPrev">⬅️ Prev</button>
+              <button class="btn small" id="btnNext">Next ➡️</button>
+            </div>
+
+            <select id="qSelect" title="Pilih resolusi">
+              <option value="">Quality: auto</option>
+            </select>
+          </div>
+
+          <div class="status" id="status">Siap.</div>
+        </div>
+      </div>
+
+      <div class="episodes">
+        <h4>Daftar Episode</h4>
+        <div class="epGrid" id="epGrid"></div>
+      </div>
+    \`;
+
+    v.querySelector("#btnClose").onclick = () => {
+      stopVideo();
+      state.currentBook = null;
+      state.chapterIndexes = [];
+      state.currentChapterIndex = 0;
+      state.lastPlayerJson = null;
+      renderViewer();
+      toast("Viewer ditutup");
+    };
+
+    v.querySelector("#btnPrev").onclick = () => goRelative(-1);
+    v.querySelector("#btnNext").onclick = () => goRelative(1);
+
+    renderEpisodeButtons();
+
+    // load & play current ep
+    loadAndPlayCurrent().catch(err => {
+      setStatus("Gagal memuat: " + err.message);
+    });
+  }
+
+  function stopVideo(){
+    const vid = $("viewer")?.querySelector("#video");
+    if(vid){
+      try{ vid.pause(); }catch{}
+      vid.removeAttribute("src");
+      try{ vid.load(); }catch{}
+    }
+  }
+
+  function renderEpisodeButtons(){
+    const epGrid = $("viewer").querySelector("#epGrid");
+    epGrid.innerHTML = "";
+
+    const arr = state.chapterIndexes;
+    if(!arr.length){
+      epGrid.innerHTML = '<div style="color: var(--muted)">Episode tidak tersedia.</div>';
+      return;
+    }
+
+    const activeCh = state.currentChapterIndex;
+
+    for(const chIdx of arr){
+      const epNum = getEpNumberFromChapterIndex(chIdx);
+      const b = document.createElement("button");
+      b.className = "epBtn" + (chIdx === activeCh ? " active" : "");
+      b.textContent = "Ep " + epNum;
+      b.onclick = () => goToChapterIndex(chIdx);
+      epGrid.appendChild(b);
+    }
+  }
+
+  function goToChapterIndex(chIdx){
+    chIdx = Number(chIdx);
+    if(!state.chapterIndexes.includes(chIdx)){
+      toast("Episode tidak ada.");
+      return;
+    }
+    state.currentChapterIndex = chIdx;
+    // update active buttons without re-build whole viewer? simplest: re-render viewer
+    renderViewer();
+  }
+
+  function goRelative(step){
+    const arr = state.chapterIndexes;
+    const pos = arr.indexOf(state.currentChapterIndex);
+    if(pos === -1) return;
+    const nextPos = pos + step;
+    if(nextPos < 0 || nextPos >= arr.length){
+      toast(step < 0 ? "Sudah episode pertama." : "Sudah episode terakhir.");
+      return;
+    }
+    state.currentChapterIndex = arr[nextPos];
+    renderViewer();
+  }
+
+  // ============== QUALITY DROPDOWN ==============
+  function buildQualityDropdown(qualities, bookId){
+    const sel = $("viewer").querySelector("#qSelect");
+    sel.innerHTML = "";
+
+    // always include auto
+    const autoOpt = document.createElement("option");
+    autoOpt.value = "";
+    autoOpt.textContent = "Quality: auto";
+    sel.appendChild(autoOpt);
+
+    if(!Array.isArray(qualities) || !qualities.length){
+      sel.disabled = true;
+      return;
+    }
+
+    sel.disabled = false;
+
+    // sort high -> low
+    const sorted = [...qualities].sort((a,b) => (Number(b.quality)||0) - (Number(a.quality)||0));
+
+    // choose selected:
+    // 1) local preferred
+    // 2) isDefault === 1
+    // 3) first
+    const pref = loadPreferredQuality(bookId);
+    let selectedQ =
+      (pref && sorted.find(x => Number(x.quality) === pref) ? pref : null) ||
+      (sorted.find(x => x.isDefault === 1)?.quality ?? null) ||
+      (sorted[0]?.quality ?? null);
+
+    for(const q of sorted){
+      const opt = document.createElement("option");
+      opt.value = String(q.quality);
+      opt.textContent = q.quality + "p" + (q.isDefault === 1 ? " (default)" : "");
+      sel.appendChild(opt);
+    }
+
+    // set selected
+    if(selectedQ != null){
+      sel.value = String(selectedQ);
+    } else {
+      sel.value = "";
+    }
+
+    // on change => swap to that quality
+    sel.onchange = () => {
+      const val = sel.value;
+      const qNum = val ? parseInt(val, 10) : null;
+      if(qNum && Number.isFinite(qNum)){
+        savePreferredQuality(bookId, qNum);
+      }
+      applyQualityToVideo(sorted, qNum);
+    };
+
+    // immediately apply selected quality
+    const initialQ = sel.value ? parseInt(sel.value,10) : null;
+    applyQualityToVideo(sorted, initialQ);
+  }
+
+  function applyQualityToVideo(sortedQualities, wantedQ){
+    const video = $("viewer").querySelector("#video");
+
+    let pick = null;
+    if(wantedQ){
+      pick = sortedQualities.find(x => Number(x.quality) === wantedQ) || null;
+    }
+    if(!pick){
+      pick = sortedQualities.find(x => x.isDefault === 1) || sortedQualities[0] || null;
+    }
+
+    let link = pick?.videoPath || pick?.videoUrl || "";
+    if(typeof link === "string" && link.startsWith("//")) link = "https:" + link;
+
+    if(!link){
+      setStatus("Link video kosong.");
+      return;
+    }
+
+    // keep current time if same episode quality switch
+    const prevTime = video.currentTime || 0;
+    const wasPaused = video.paused;
+
+    video.src = link;
+    video.load();
+
+    if(prevTime > 0){
+      video.currentTime = prevTime;
+    }
+
+    if(!wasPaused){
+      video.play().catch(()=>{});
+    }
+
+    setStatus("Quality: " + (pick?.quality ? pick.quality + "p" : "auto"));
+  }
+
+  // ============== API FLOWS ==============
+  async function loadList(mode, page=1, query=""){
+    state.mode = mode;
+    state.page = page;
+    state.query = query;
+
+    $("grid").innerHTML = '<div style="color: var(--muted); padding: 10px">Loading…</div>';
+
+    let path = "";
+    if(mode === "foryou") path = "/foryou/" + page;
+    if(mode === "new") path = "/new/" + page;
+    if(mode === "rank") path = "/rank/" + page;
+    if(mode === "search") path = "/search/" + encodeURIComponent(query) + "/" + page;
+
+    const json = await jget(path); // proxy will append lang=in
+    const list = json?.data?.list || [];
+    state.list = list.slice(0, DRAMA_PER_PAGE);
+
+    renderList();
+    toast("Loaded: " + mode + " p" + page);
+  }
+
+  async function openBook(bookId, title, cover){
+    stopVideo();
+
+    state.currentBook = String(bookId);
+    state.currentTitle = title || "Untitled";
+    state.currentCover = cover || "";
+
+    // IMPORTANT: default first episode = chapterIndex 0 (Ep 1)
+    state.currentChapterIndex = 0;
+    state.chapterIndexes = [];
+    state.lastPlayerJson = null;
+
+    toast("Ambil episode…");
+
+    const json = await jget("/chapters/" + encodeURIComponent(bookId));
+    const chapters = json?.data?.chapterList || [];
+    const arr = Array.isArray(chapters) ? chapters : [];
+
+    // build chapterIndexes from API (include 0)
+    const idxs = arr
+      .map(x => Number(x?.chapterIndex))
+      .filter(n => Number.isFinite(n))
+      .sort((a,b)=>a-b);
+
+    // if API returns chapterIndex starting at 0, we will have 0 included.
+    // if for some reason 0 missing, we still allow it by fallback (optional):
+    if(idxs.length && idxs[0] !== 0){
+      // uncomment if you REALLY want force 0 even if not present:
+      // idxs.unshift(0);
+    }
+
+    state.chapterIndexes = [...new Set(idxs)];
+
+    // set current to first available
+    if(state.chapterIndexes.length){
+      state.currentChapterIndex = state.chapterIndexes[0]; // ideally 0
+    } else {
+      state.currentChapterIndex = 0;
+    }
+
+    renderViewer();
+  }
+
+  async function loadAndPlayCurrent(){
+    const bookId = state.currentBook;
+    if(!bookId) return;
+
+    const chIdx = state.currentChapterIndex;
+    const epNum = getEpNumberFromChapterIndex(chIdx);
+
+    setStatus("Mengambil sumber video…");
+
+    // IMPORTANT: use index=chapterIndex (so index=0 works)
+    const json = await jget(
+      "/watch/player?bookId=" + encodeURIComponent(bookId) +
+      "&index=" + encodeURIComponent(chIdx) +
+      "&lang=in"
+    );
+
+    state.lastPlayerJson = json;
+
+    if(json?.success !== true){
+      throw new Error("player API gagal");
+    }
+
+    const data = json?.data || {};
+    const qualities = Array.isArray(data?.qualities) ? data.qualities : [];
+
+    // set video initial src: prefer default quality/videoUrl
+    const video = $("viewer").querySelector("#video");
+    let initial = data?.videoUrl || "";
+    if(qualities.length){
+      const sorted = [...qualities].sort((a,b) => (Number(b.quality)||0) - (Number(a.quality)||0));
+      const pref = loadPreferredQuality(bookId);
+      const pick =
+        (pref && sorted.find(x => Number(x.quality) === pref)) ||
+        sorted.find(x => x.isDefault === 1) ||
+        sorted[0];
+      initial = pick?.videoPath || pick?.videoUrl || initial;
+    }
+    if(typeof initial === "string" && initial.startsWith("//")) initial = "https:" + initial;
+
+    video.src = initial;
+    video.load();
+
+    // build dropdown & apply quality selection (this will also set src accordingly)
+    buildQualityDropdown(qualities, bookId);
+
+    try{
+      await video.play();
+      setStatus("Memutar Ep " + epNum);
+    }catch{
+      setStatus("Klik play untuk mulai (autoplay diblokir browser).");
+    }
+  }
+
+  // ============== UI EVENTS ==============
+  $("btnForyou").onclick = () => loadList("foryou", 1);
+  $("btnNew").onclick = () => loadList("new", 1);
+  $("btnRank").onclick = () => loadList("rank", 1);
+
+  $("btnSearch").onclick = () => {
+    const q = $("q").value.trim();
+    if(!q) return toast("Masukkan judul dulu.");
+    loadList("search", 1, q);
+  };
+
+  $("q").addEventListener("keydown", (e) => {
+    if(e.key === "Enter") $("btnSearch").click();
+  });
+
+  // init
+  loadList("foryou", 1).catch(err => {
+    $("grid").innerHTML = '<div style="color: var(--danger); padding: 10px">Error: ' + esc(err.message) + '</div>';
+  });
+</script>
+</body>
+</html>`;
+}
